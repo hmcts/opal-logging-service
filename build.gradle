@@ -232,7 +232,7 @@ dependencies {
   openapiImplementation "tools.jackson.dataformat:jackson-dataformat-yaml"
   openapiImplementation "org.mozilla:rhino:1.9.2"
 
-  implementation('uk.gov.hmcts:opal-common-lib:0.3.46') {
+  implementation('uk.gov.hmcts:opal-common-lib:0.3.47') {
     exclude group: 'com.microsoft.azure', module: 'applicationinsights-spring-boot-starter'
     exclude group: 'org.springframework.boot', module: 'spring-boot-starter-data-redis'
     exclude group: 'org.springframework.boot', module: 'spring-boot-starter-security'
