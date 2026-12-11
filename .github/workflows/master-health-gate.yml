@@ -42,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          repository: hmcts/opal-logging-service
           ref: master
           persist-credentials: false
       - name: Refresh master health status
