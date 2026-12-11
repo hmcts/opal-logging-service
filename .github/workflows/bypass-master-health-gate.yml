@@ -1,0 +1,73 @@
+name: Bypass master health gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number targeting master
+        required: true
+        type: number
+      reason:
+        description: Why this master failure may be bypassed for this PR
+        required: true
+        type: string
+      operation:
+        description: Approve or revoke an existing approval
+        required: true
+        default: approve
+        type: choice
+        options: [approve, revoke]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  statuses: write
+  pull-requests: read
+  issues: write
+
+concurrency:
+  group: master-health-gate-serial
+  cancel-in-progress: false
+
+jobs:
+  master-health-bypass:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          persist-credentials: false
+      - name: Validate approval
+        if: inputs.operation == 'approve'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPAL_ADMIN_MEMBERSHIP_TOKEN: ${{ secrets.OPAL_ADMIN_MEMBERSHIP_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BYPASS_REASON: ${{ inputs.reason }}
+        run: python3 bin/ci/master_health.py validate --pr "$PR_NUMBER" --reason "$BYPASS_REASON"
+      - name: Upload immutable approval record
+        if: inputs.operation == 'approve'
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-health-bypass-${{ inputs.pr_number }}
+          path: approval.json
+          if-no-files-found: error
+      - name: Grant bypass
+        if: inputs.operation == 'approve'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPAL_ADMIN_MEMBERSHIP_TOKEN: ${{ secrets.OPAL_ADMIN_MEMBERSHIP_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: python3 bin/ci/master_health.py grant --pr "$PR_NUMBER" --artifact-id "$ARTIFACT_ID"
+      - name: Revoke bypass
+        if: inputs.operation == 'revoke'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPAL_ADMIN_MEMBERSHIP_TOKEN: ${{ secrets.OPAL_ADMIN_MEMBERSHIP_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BYPASS_REASON: ${{ inputs.reason }}
+        run: python3 bin/ci/master_health.py revoke --pr "$PR_NUMBER" --reason "$BYPASS_REASON"
