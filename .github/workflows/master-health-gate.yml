@@ -1,0 +1,57 @@
+name: Master health gate
+
+on:
+  status: {}
+  check_run:
+    types: [created, rerequested, completed]
+  check_suite:
+    types: [completed]
+  workflow_run:
+    workflows: [Template CI, CodeQL]
+    branches: [master]
+    types: [requested, in_progress, completed]
+  pull_request_target:
+    branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review]
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  statuses: write
+  pull-requests: read
+  issues: write
+
+concurrency:
+  group: master-health-gate-serial
+  cancel-in-progress: false
+
+jobs:
+  master-health-gate-publisher:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'status' && contains(github.event.branches.*.name, 'master')) ||
+      (github.event_name == 'check_run' && github.event.check_run.check_suite.head_branch == 'master') ||
+      (github.event_name == 'check_suite' && github.event.check_suite.head_branch == 'master') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'master')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          persist-credentials: false
+      - name: Refresh master health status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPAL_ADMIN_MEMBERSHIP_TOKEN: ${{ secrets.OPAL_ADMIN_MEMBERSHIP_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [[ -n "$PR_NUMBER" ]]; then
+            python3 bin/ci/master_health.py refresh --pr "$PR_NUMBER"
+          else
+            python3 bin/ci/master_health.py refresh
+          fi
