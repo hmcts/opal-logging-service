@@ -40,11 +40,19 @@ jobs:
       (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'master')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          repository: hmcts/opal-logging-service
-          ref: master
-          persist-credentials: false
+      - name: Load gate script from protected master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          master_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/master" --jq '.object.sha')"
+          if [[ ! "$master_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not resolve a valid master commit SHA" >&2
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/contents/bin/ci/master_health.py?ref=${master_sha}" \
+            --jq '.content' | base64 --decode > "$RUNNER_TEMP/master_health.py"
+          test -s "$RUNNER_TEMP/master_health.py"
       - name: Refresh master health status
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,7 +60,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           if [[ -n "$PR_NUMBER" ]]; then
-            python3 bin/ci/master_health.py refresh --pr "$PR_NUMBER"
+            python3 "$RUNNER_TEMP/master_health.py" refresh --pr "$PR_NUMBER"
           else
-            python3 bin/ci/master_health.py refresh
+            python3 "$RUNNER_TEMP/master_health.py" refresh
           fi
