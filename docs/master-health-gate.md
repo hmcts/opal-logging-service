@@ -1,42 +1,46 @@
 # Logging service master health gate
 
-## What it does
+## Behaviour
 
-The existing logging service runs `Template CI` (`build`) and CodeQL (`Analyze (java)`) on `master`. Jenkins also publishes branch and test results. On 30 November 2026, all four kinds of signal appeared on the latest master commit. The existing master ruleset (ID `19910521`) required `build` and `continuous-integration/jenkins/pr-head`, with strict up-to-date checks. Recheck these live settings before enforcement.
+The logging service has `Template CI` (`build`), CodeQL (`Analyze (java)`), Jenkins check runs, and the `continuous-integration/jenkins/branch` commit status on master. The gate reads those signals from the latest master SHA. Missing `build`, CodeQL, or Jenkins branch status is pending. Other non-notification checks and external statuses on that commit also count. Monitoring and Teams notification jobs are excluded to avoid self-reference.
 
-`Comment on master pipeline status` refreshes one bot warning per open PR targeting master when master is failing or building, and removes it after recovery. It runs after relevant check events, hourly at minute 7, and on manual dispatch. It scans all open PRs, including inactive ones, and paginates their comments. Unknown health fails visibly without claiming success.
+If a new run is pending, the gate checks the last completed result for that signal on the same SHA, then recent master commits (up to 20) if needed. A last completed failure keeps master **failing** while the newer run is in progress. A last completed success does not make a pending current run green. A completed success for the current run supersedes an older failure. API errors and a moving master never produce a success. The commenter uses the same classification, so it keeps the master-failure warning while the last completed build is red.
 
-`Master health gate` reads the latest master SHA, all pages of its check runs, and the combined commit statuses, then checks that master has not moved. It includes Jenkins, CodeQL, CI, and other non-notification checks. A failure wins over pending work. Missing `build` or CodeQL remains pending. The monitoring jobs and Teams notification `report` job are excluded to avoid self-reference. It publishes `master-health-gate` on each master PR's head and test merge SHA, independently of the PR's own checks. It refreshes on master check events, new and updated PRs, the hourly schedule, and manual dispatch. The privileged gate job fetches only `master_health.py` from an exact commit SHA on protected master through the GitHub API. It never checks out or runs PR code, and a failed fetch stops before publishing a status.
+`Master health gate` publishes the independent `master-health-gate` status on each open PR targeting master, on both the PR head and GitHub's test merge SHA when available. It refreshes on relevant master events, hourly at minute 7, and manual dispatch. A small `pull_request` workflow with no token permissions signals PR open/head/label changes; its `workflow_run` event asks the privileged gate to refresh all open master PRs. The privileged job ignores the signal run's artifacts and PR code. It fetches only `master_health.py` from an exact SHA on protected master through the GitHub API.
 
-## Manual bypass
+The existing PR checks remain separately required. The bot commenter creates or updates one master warning per PR while master is failing or building and removes it after recovery. It scans inactive PRs hourly and paginates comments.
 
-`Bypass master health gate` accepts an open master PR number, a nonempty reason, and an `approve` or `revoke` operation. Approval requires active membership in `hmcts/opal-admins`, confirmed with the GitHub team membership API. GitHub requires repository write access to dispatch a workflow. Re-runs are rejected. Approval also requires all other required PR checks to pass and an identified failing master signal. The workflow records the exact PR head, master SHA, failing checks, approver, time, and reason in a workflow artifact. Its bot comment is an audit pointer, not an authority record. Each gate refresh verifies the artifact's successful manual workflow run and team membership. Changed PR head, changed master SHA or failure identity, master recovery, revocation, and unverifiable or expired records invalidate approval. The gate and bypass share one serial concurrency group.
+## `fixes-master` exception
 
-The artifact has the repository's normal retention period. Expiry invalidates a bypass on refresh. GitHub does not offer an atomic merge-time hook for this status workflow: a prior success can remain visible between a master failure or API outage and the next successful refresh. Any repository writer or integration with status-write access can publish a commit status unless the ruleset pins an expected source. Keep workflow editing restricted and select the GitHub Actions source for this context if the ruleset UI offers it. Do not treat this as a guarantee against that timing window.
+Create a repository label named exactly `fixes-master`. When master is failing, a PR with that label gets a successful **master-health-gate** status so a fix for master can be merged. Removing the label restores a failing gate on the next refresh. The label has no effect while master health is building or unknown, and it never changes the PR's own checks or review requirements.
 
-## Permissions and secret
+This is a deliberate change from the previous `opal-admins` approval workflow. GitHub permits anyone with repository **triage** access or higher to apply and remove labels. The gate does not verify who applied `fixes-master`, record a reason, or bind the exception to a particular PR head or master SHA. The label remains effective for later master failures until removed. Use it only for a PR that fixes the failing master check, and remove it after recovery. Do not treat it as a restricted maintainer approval.
 
-The commenter uses `contents: read`, `checks: read`, `statuses: read`, and `pull-requests: write` for comments. The gate and bypass use `contents: read`, `actions: read` for artifacts/runs, `checks: read`, `pull-requests: read`, `issues: write` for the audit comment, and `statuses: write`. No workflow edits branch protection or the ruleset.
+## Permissions and setup
 
-For bypass, add an Actions repository secret `OPAL_ADMIN_MEMBERSHIP_TOKEN`: a fine-grained token owned by an HMCTS organisation member who can see `opal-admins`, with organisation **Members: read** and no repository write permission. The gate uses it only when verifying an existing approval. Missing or expired token prevents a bypass from being granted or retained. All status writes use the workflow `GITHUB_TOKEN`. Rotate the secret before expiry.
+The commenter needs `contents: read`, `checks: read`, `statuses: read`, and `pull-requests: write` for comments. The gate needs `contents: read` to fetch its trusted script, `checks: read`, `pull-requests: read`, and `statuses: write`. The `OPAL_ADMIN_MEMBERSHIP_TOKEN` secret and manual bypass workflow are no longer used. No workflow edits the ruleset.
+
+The master ruleset observed on 30 November 2026 (ID `19910521`) required `build` and `continuous-integration/jenkins/pr-head` with strict up-to-date checks. Verify the current rules before enforcement. Adding `master-health-gate` as a required check must preserve all existing required PR checks and reviews.
 
 ## Rollout and manual tests
 
-1. Merge through normal review, leaving ruleset `19910521` unchanged. Confirm the commenter and gate workflows appear in Actions. Dispatch each once on master. Confirm their hourly runs around minute 7 and a status on an open PR. No merge behaviour changes yet.
-2. On an open PR with passing required PR checks, confirm healthy master gives a green `master-health-gate`. Run the commenter twice to confirm one warning at most, and confirm a recovered master removes it. Check an inactive PR after an hourly run. Confirm a PR targeting another branch receives no gate.
-3. When master genuinely fails, confirm the gate is red and the warning names the failing state. During a build or unknown API result, confirm it never reports green. Confirm CodeQL and Jenkins failures count. Confirm a failed PR check remains failed independently of the master gate. Use a fork PR to confirm the privileged workflows do not execute fork code.
-4. Add `OPAL_ADMIN_MEMBERSHIP_TOKEN`. With red master and a clean PR, run **Bypass master health gate** as an active `opal-admins` member with a reason. Inspect its artifact, audit comment and green gate. Confirm a repository writer outside the team, an empty reason, and a PR with failed required checks are rejected. Run the gate again and confirm approval persists. Change the PR head, master SHA, or master failure; recover master; revoke; and test an unavailable membership token or artifact. Each must invalidate approval on refresh.
-5. **Only after explicit approval**, edit the existing master ruleset and add `master-health-gate` as a required check, with the GitHub Actions source if available. Preserve `build`, `continuous-integration/jenkins/pr-head`, strict up-to-date checks, reviews, and all other rules. Verify the merge box blocks a healthy PR when master is red and still blocks a failing PR after a valid master bypass. Check the head/test merge SHA shown by GitHub.
+1. Merge through normal review and leave the ruleset unchanged. Create the `fixes-master` label. Dispatch the commenter and gate workflows on master, then check their event and minute-7 hourly runs. Confirm `PR master gate refresh signal` starts on PR and label changes and the gate follows its completion. Confirm an inactive open master PR receives a status and at most one warning comment. If fork PR workflows need approval, the hourly refresh remains the fallback.
+2. Confirm a healthy master gives a green gate. Make a master build fail and verify a red gate and warning. Start a new run while that failed result is still the last completed one: the gate must stay red. After the new run succeeds, the gate must turn green and the warning must disappear. A pending run after a last completed success must stay pending.
+3. With master red, add `fixes-master` to a PR with passing required PR checks. Verify only `master-health-gate` turns green. Remove the label and verify it turns red again. Confirm a failed required PR check still blocks merging despite the label. Confirm the label does not turn an unknown or building master green. Test a fork PR without executing fork code.
+4. **Only after explicit approval**, add `master-health-gate` to the existing master ruleset's required checks, with GitHub Actions as the expected source if available. Preserve all existing checks, strict up-to-date behaviour, reviews, and other rules. Verify the merge box blocks a healthy PR when master is red unless `fixes-master` is applied; a failing PR check must always block.
 
-## Rollback
+## Limitations and rollback
 
-Remove only `master-health-gate` from the existing ruleset's required checks, leaving every other rule intact. Revert these new workflows and scripts if needed. The commenter schedule can be kept or reverted separately. Historical statuses and audit comments remain visible.
+A previously published successful status can remain visible between a master failure or API outage and the next successful refresh. GitHub does not provide an atomic merge-time hook for this status workflow. A repository writer or integration with status-write access can publish a status unless the ruleset pins an expected source. The `fixes-master` label is a broad exception, not an authorisation record.
+
+This public repository uses a `pull_request` signal followed by `workflow_run` because GitHub's default policy may block `pull_request_target` in public repositories. Check the Actions runs after rollout. If the signal workflow is delayed for fork PR approval, status updates rely on the hourly run until it completes.
+
+To roll back enforcement, remove only `master-health-gate` from the ruleset's required checks. Leave the existing PR checks and reviews intact. Then revert the gate workflow and script if needed; the commenter schedule can remain independent. Historical statuses and comments remain visible.
 
 ## GitHub references
 
-- [Required checks, strict mode, and status source](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
-- [Commit statuses and workflow token permissions](https://docs.github.com/en/rest/commits/statuses)
+- [Commit status history and combined status](https://docs.github.com/en/rest/commits/statuses)
+- [Check-run history](https://docs.github.com/en/rest/checks/runs)
+- [Label permissions](https://docs.github.com/en/issues/using-labels-and-milestones-to-track-work/managing-labels)
+- [Required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 - [Required check head versus test merge SHA](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
-- [Workflow events and default-branch behaviour](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)
-- [Workflow artifacts](https://docs.github.com/en/rest/actions/artifacts)
-- [Team membership API](https://docs.github.com/en/rest/teams/members)

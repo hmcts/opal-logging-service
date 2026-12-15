@@ -1,240 +1,199 @@
 import importlib.util
-import io
 import json
 import pathlib
-import tempfile
 import unittest
 from unittest.mock import patch
-import zipfile
 
 SPEC = importlib.util.spec_from_file_location("master_health", pathlib.Path(__file__).with_name("master_health.py"))
 health = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(health)
 REPO = "hmcts/opal-logging-service"
 SHA = "a" * 40
-HEAD = "b" * 40
+PR_HEAD = "b" * 40
+PREVIOUS = "c" * 40
+BUILD = ("check", "github-actions", "build")
+CODEQL = ("check", "github-actions", "CodeQL")
+JENKINS = ("status", health.JENKINS_BRANCH)
 
 
-def check(name, conclusion="success", status="completed"):
-    return {"name": name, "status": status, "conclusion": conclusion,
-            "app": {"slug": "github-actions"}, "started_at": "2026-11-20T10:00:00Z"}
+def entry(state, identity="signal:failure"):
+    return ("2026-12-15T10:00:00Z", 1, state, identity)
+
+
+def snapshot(states, completed=None):
+    latest = {key: entry(state) for key, state in states.items()}
+    terminal = {key: entry(state) for key, state in (completed or states).items() if state != "pending"}
+    return latest, terminal
+
+
+GREEN = snapshot({BUILD: "success", CODEQL: "success", JENKINS: "success"})
+BUILDING = snapshot({BUILD: "pending", CODEQL: "success", JENKINS: "success"},
+                    {CODEQL: "success", JENKINS: "success"})
 
 
 class MasterHealthTests(unittest.TestCase):
-    def evaluate(self, checks, statuses=None, second_sha=SHA):
-        with patch.object(health, "master_sha", side_effect=[SHA, second_sha]), \
-             patch.object(health, "api", return_value={"statuses": statuses or []}), \
-             patch.object(health, "pages", return_value=checks):
+    def evaluate(self, current, earlier=None, history=None, end_sha=SHA):
+        snapshots = [current] + ([earlier] if earlier else [])
+        with patch.object(health, "master_sha", side_effect=[SHA, end_sha]), \
+             patch.object(health, "snapshot", side_effect=snapshots), \
+             patch.object(health, "api", return_value=history or [{"sha": SHA}, {"sha": PREVIOUS}]):
             return health.master_health(REPO)
 
-    def test_passing_and_monitoring_check_exclusion(self):
-        result = self.evaluate([check("build"), check("Analyze"), check("master-health-gate-publisher", "failure")])
-        self.assertEqual("passing", result["state"])
-        self.assertEqual("passing", self.evaluate([check("build"), check("Analyze (java)")])["state"])
+    def test_passing_and_current_failure(self):
+        self.assertEqual("passing", self.evaluate(GREEN)["state"])
+        red = snapshot({BUILD: "failure", CODEQL: "success", JENKINS: "success"})
+        self.assertEqual("failing", self.evaluate(red)["state"])
 
-    def test_failing_building_and_missing_checks(self):
-        self.assertEqual("failing", self.evaluate([check("build", "failure"), check("Analyze")])["state"])
-        self.assertEqual("building", self.evaluate([check("build"), check("Analyze", status="in_progress")])["state"])
-        self.assertEqual("building", self.evaluate([check("build")])["state"])
-
-    def test_security_and_external_status_failures(self):
-        self.assertEqual("failing", self.evaluate([check("build"), check("Analyze", "failure")])["state"])
-        result = self.evaluate([check("build"), check("Analyze")], [{"context": "jenkins/master", "state": "failure"}])
+    def test_last_completed_red_on_same_commit_remains_failing(self):
+        pending_with_red_history = snapshot(
+            {BUILD: "pending", CODEQL: "success", JENKINS: "success"},
+            {BUILD: "failure", CODEQL: "success", JENKINS: "success"})
+        result = self.evaluate(pending_with_red_history)
         self.assertEqual("failing", result["state"])
-        self.assertIn("status:jenkins/master:failure", result["failures"])
+        self.assertIn("last-completed:signal:failure", result["failures"])
+
+    def test_last_completed_red_on_previous_commit_remains_failing(self):
+        previous_red = snapshot({BUILD: "failure", CODEQL: "success", JENKINS: "success"})
+        self.assertEqual("failing", self.evaluate(BUILDING, previous_red)["state"])
+
+    def test_previous_green_does_not_make_pending_current_build_green(self):
+        self.assertEqual("building", self.evaluate(BUILDING, GREEN)["state"])
+
+    def test_new_completed_success_supersedes_older_failure(self):
+        self.assertEqual("passing", self.evaluate(GREEN)["state"])
+
+    def test_missing_expected_security_check_stays_pending_or_red(self):
+        no_codeql = snapshot({BUILD: "success", JENKINS: "success"})
+        self.assertEqual("building", self.evaluate(no_codeql, GREEN)["state"])
+        previous_red_codeql = snapshot({BUILD: "success", CODEQL: "failure", JENKINS: "success"})
+        self.assertEqual("failing", self.evaluate(no_codeql, previous_red_codeql)["state"])
+
+    def test_missing_jenkins_status_is_not_passing(self):
+        no_jenkins = snapshot({BUILD: "success", CODEQL: "success"})
+        self.assertEqual("building", self.evaluate(no_jenkins, GREEN)["state"])
 
     def test_unknown_on_api_failure_or_master_movement(self):
         with patch.object(health, "master_sha", side_effect=health.ApiError("rate limit")):
             self.assertEqual("unknown", health.master_health(REPO)["state"])
-        self.assertEqual("unknown", self.evaluate([check("build"), check("Analyze")], second_sha=HEAD)["state"])
+        self.assertEqual("unknown", self.evaluate(GREEN, end_sha=PR_HEAD)["state"])
 
-    def test_open_pr_pagination_and_unrelated_base_filter(self):
-        with patch.object(health, "api", side_effect=[[{"number": i} for i in range(100)], [{"number": 101}]]) as mocked:
+    def test_unknown_if_master_moves_during_history_lookup(self):
+        result = self.evaluate(BUILDING, GREEN, history=[{"sha": PR_HEAD}])
+        self.assertEqual("unknown", result["state"])
+
+    def test_snapshot_uses_latest_pending_and_last_completed_failure(self):
+        checks = [
+            {"id": 2, "name": "build", "app": {"slug": "github-actions"},
+             "started_at": "2026-12-15T11:00:00Z", "status": "in_progress", "conclusion": None},
+            {"id": 1, "name": "build", "app": {"slug": "github-actions"},
+             "started_at": "2026-12-15T10:00:00Z", "status": "completed", "conclusion": "failure"},
+            {"id": 3, "name": "Analyze (java)", "app": {"slug": "github-actions"},
+             "started_at": "2026-12-15T10:00:00Z", "status": "completed", "conclusion": "success"},
+            {"id": 4, "name": "report", "app": {"slug": "github-actions"},
+             "started_at": "2026-12-15T10:00:00Z", "status": "completed", "conclusion": "failure"},
+        ]
+        statuses = [
+            {"id": 6, "context": health.JENKINS_BRANCH, "state": "pending", "created_at": "2026-12-15T11:00:00Z"},
+            {"id": 5, "context": health.JENKINS_BRANCH, "state": "failure", "created_at": "2026-12-15T10:00:00Z"},
+            {"id": 7, "context": health.CONTEXT, "state": "failure", "created_at": "2026-12-15T10:00:00Z"},
+        ]
+        with patch.object(health, "pages", side_effect=[checks, statuses]):
+            latest, completed = health.snapshot(REPO, SHA)
+        self.assertEqual("pending", latest[BUILD][2])
+        self.assertEqual("failure", completed[BUILD][2])
+        self.assertEqual("pending", latest[JENKINS][2])
+        self.assertEqual("failure", completed[JENKINS][2])
+        self.assertEqual("success", latest[CODEQL][2])
+        self.assertNotIn(("check", "github-actions", "report"), latest)
+        self.assertNotIn(("status", health.CONTEXT), latest)
+
+    def test_expected_checks_are_fetched_by_name_if_general_list_omits_them(self):
+        build = {"id": 1, "name": "build", "app": {"slug": "github-actions"},
+                 "started_at": "2026-12-15T10:00:00Z", "status": "completed", "conclusion": "success"}
+        codeql = {"id": 2, "name": "Analyze (java)", "app": {"slug": "github-actions"},
+                  "started_at": "2026-12-15T10:00:00Z", "status": "completed", "conclusion": "success"}
+        status = {"context": health.JENKINS_BRANCH, "state": "success", "created_at": "2026-12-15T10:00:00Z"}
+        with patch.object(health, "pages", side_effect=[[], [build], [], [codeql], [status]]) as called:
+            latest, _ = health.snapshot(REPO, SHA)
+        self.assertEqual("success", latest[BUILD][2])
+        self.assertEqual("success", latest[CODEQL][2])
+        self.assertIn("check_name=build", called.call_args_list[1].args[0])
+
+    def test_paginates_open_prs_and_comments(self):
+        with patch.object(health, "api", side_effect=[[{"number": i} for i in range(100)], [{"number": 101}]]) as called:
             self.assertEqual(101, len(health.pages(f"repos/{REPO}/pulls?state=open&base=master")))
-            self.assertIn("base=master", mocked.call_args_list[0].args[0])
+            self.assertIn("base=master", called.call_args_list[0].args[0])
 
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        self.red = {"state": "failing", "sha": SHA, "failures": ["check:github-actions:Analyze:failure"]}
+        self.red = {"state": "failing", "sha": SHA, "failures": ["last-completed:check:github-actions:build:failure"]}
         self.green = {"state": "passing", "sha": SHA, "failures": []}
-        self.pull = {"state": "open", "base": {"ref": "master"}, "head": {"sha": HEAD}}
+        self.pull = {"state": "open", "base": {"ref": "master"}, "head": {"sha": PR_HEAD}, "labels": []}
 
-    def test_pr_on_other_branch_is_rejected(self):
+    def test_other_base_branch_rejected(self):
         with patch.object(health, "api", return_value={"state": "open", "base": {"ref": "develop"}}):
             with self.assertRaises(health.ApiError):
                 health.pr(REPO, 12)
 
-    def test_gate_independent_of_pr_pipeline(self):
-        with patch.object(health, "pr", return_value=self.pull), \
-             patch.object(health, "valid_approval", return_value=None), \
+    def test_red_master_blocks_without_label(self):
+        with patch.object(health, "pr", return_value=self.pull), patch.object(health, "publish") as published:
+            health.refresh_one(REPO, 12, self.red, "run")
+            self.assertEqual("failure", published.call_args.args[2])
+
+    def test_fixes_master_label_bypasses_only_master_gate(self):
+        labeled = {**self.pull, "labels": [{"name": "fixes-master"}]}
+        with patch.object(health, "pr", return_value=labeled), \
+             patch.object(health, "master_sha", return_value=SHA), \
+             patch.object(health, "publish") as published:
+            health.refresh_one(REPO, 12, self.red, "run")
+            self.assertEqual("success", published.call_args.args[2])
+            self.assertIn("fixes-master", published.call_args.args[3])
+
+    def test_label_removal_and_repeated_polling_restore_failure(self):
+        labeled = {**self.pull, "labels": [{"name": "fixes-master"}]}
+        with patch.object(health, "pr", side_effect=[labeled, labeled, self.pull, self.pull]), \
+             patch.object(health, "master_sha", return_value=SHA), \
+             patch.object(health, "publish") as published:
+            health.refresh_one(REPO, 12, self.red, "run")
+            health.refresh_one(REPO, 12, self.red, "run")
+            self.assertEqual(["success", "failure"], [call.args[2] for call in published.call_args_list])
+
+    def test_label_removed_during_refresh_cannot_publish_success(self):
+        labeled = {**self.pull, "labels": [{"name": "fixes-master"}]}
+        with patch.object(health, "pr", side_effect=[labeled, self.pull]), \
+             patch.object(health, "master_sha", return_value=SHA), \
              patch.object(health, "publish") as published:
             health.refresh_one(REPO, 12, self.red, "run")
             self.assertEqual("failure", published.call_args.args[2])
+
+    def test_building_and_unknown_cannot_be_bypassed_by_label(self):
+        labeled = {**self.pull, "labels": [{"name": "fixes-master"}]}
+        for state in ("building", "unknown"):
+            with patch.object(health, "pr", return_value=labeled), patch.object(health, "publish") as published:
+                health.refresh_one(REPO, 12, {"state": state, "sha": None, "failures": []}, "run")
+                self.assertEqual("pending", published.call_args.args[2])
+
+    def test_master_green_is_independent_of_pr_checks(self):
         with patch.object(health, "pr", return_value=self.pull), \
-             patch.object(health, "revoke"), patch.object(health, "master_sha", return_value=SHA), \
+             patch.object(health, "master_sha", return_value=SHA), \
              patch.object(health, "publish") as published:
             health.refresh_one(REPO, 12, self.green, "run")
             self.assertEqual("success", published.call_args.args[2])
 
-    def test_pending_on_building_or_unknown(self):
-        for state in ("building", "unknown"):
-            with patch.object(health, "pr", return_value=self.pull), patch.object(health, "revoke"), \
-                 patch.object(health, "publish") as published:
-                health.refresh_one(REPO, 12, {"state": state, "sha": None, "failures": []}, "run")
-                self.assertEqual("pending", published.call_args.args[2])
-
-    def test_head_or_master_change_invalidates_approval(self):
-        record = {"pr": 12, "head_sha": HEAD, "master_sha": SHA, "failures": self.red["failures"],
-                  "reason": "incident", "approver": "maintainer"}
-        with patch.object(health, "artifact_record", return_value=record), patch.object(health, "authorised"), \
-             patch.object(health, "revoke") as revoke:
-            self.assertIsNone(health.valid_approval(REPO, 12, "c" * 40, self.red))
-            self.assertEqual(1, revoke.call_count)
-        with patch.object(health, "artifact_record", return_value=record), patch.object(health, "authorised"), \
-             patch.object(health, "revoke") as revoke:
-            self.assertIsNone(health.valid_approval(REPO, 12, HEAD, {**self.red, "sha": "c" * 40}))
-            self.assertEqual(1, revoke.call_count)
-
-    def test_valid_approval_survives_repeated_polling(self):
-        record = {"pr": 12, "head_sha": HEAD, "master_sha": SHA, "failures": self.red["failures"],
-                  "reason": "incident", "approver": "maintainer"}
-        with patch.object(health, "artifact_record", return_value=record), patch.object(health, "authorised"), \
-             patch.object(health, "revoke") as revoke:
-            self.assertEqual(record, health.valid_approval(REPO, 12, HEAD, self.red))
-            self.assertEqual(record, health.valid_approval(REPO, 12, HEAD, self.red))
-            revoke.assert_not_called()
-
-    def test_invalid_artifact_fails_closed(self):
-        with patch.object(health, "artifact_record", side_effect=health.ApiError("gone")), \
-             patch.object(health, "revoke") as revoke:
-            self.assertIsNone(health.valid_approval(REPO, 12, HEAD, self.red))
-            revoke.assert_called_once()
-
-    def test_missing_reason(self):
-        with self.assertRaisesRegex(health.ApiError, "reason"):
-            health.validate(REPO, 12, " ", "maintainer", 10, "approval.json")
-
-    def test_only_active_opal_admins_can_authorise(self):
-        process = type("Result", (), {"returncode": 0, "stdout": b'{"state":"active","role":"member"}'})()
-        with patch.dict("os.environ", {"OPAL_ADMIN_MEMBERSHIP_TOKEN": "test-read-token"}), \
-             patch.object(health, "api") as api, \
-             patch.object(health.subprocess, "run", return_value=process) as called:
-            health.authorised(REPO, "team-member")
-            api.assert_not_called()
-            self.assertIn("orgs/hmcts/teams/opal-admins/memberships/team-member", called.call_args.args[0])
-            self.assertEqual("test-read-token", called.call_args.kwargs["env"]["GH_TOKEN"])
-        with patch.dict("os.environ", {"OPAL_ADMIN_MEMBERSHIP_TOKEN": "test-read-token"}), \
-             patch.object(health.subprocess, "run", return_value=type("Result", (), {
-                 "returncode": 0, "stdout": b'{"state":"pending"}'})()):
-            with self.assertRaisesRegex(health.ApiError, "not an active"):
-                health.authorised(REPO, "outsider")
-
-    def test_missing_or_failed_team_verification_fails_closed(self):
-        with patch.dict("os.environ", {"OPAL_ADMIN_MEMBERSHIP_TOKEN": ""}):
-            with self.assertRaisesRegex(health.ApiError, "OPAL_ADMIN_MEMBERSHIP_TOKEN"):
-                health.authorised(REPO, "admin-user")
-        with patch.dict("os.environ", {"OPAL_ADMIN_MEMBERSHIP_TOKEN": "test-read-token"}), \
-             patch.object(health.subprocess, "run", return_value=type("Result", (), {
-                 "returncode": 1, "stdout": b""})()):
-            with self.assertRaisesRegex(health.ApiError, "Could not verify"):
-                health.authorised(REPO, "admin-user")
-
-    def test_rerun_cannot_reuse_original_approver_identity(self):
-        with patch.dict("os.environ", {"GITHUB_RUN_ATTEMPT": "2", "GITHUB_ACTOR": "opal-admin",
-                                            "GITHUB_TRIGGERING_ACTOR": "outsider"}):
-            with self.assertRaisesRegex(health.ApiError, "re-runs are not allowed"):
-                health.validate(REPO, 12, "reason", "opal-admin", 55, "approval.json")
-
-    def test_membership_loss_invalidates_existing_approval(self):
-        record = {"pr": 12, "head_sha": HEAD, "master_sha": SHA, "failures": self.red["failures"],
-                  "reason": "incident", "approver": "former-admin"}
-        with patch.object(health, "artifact_record", return_value=record), \
-             patch.object(health, "authorised", side_effect=health.ApiError("team membership removed")), \
-             patch.object(health, "revoke") as revoke:
-            self.assertIsNone(health.valid_approval(REPO, 12, HEAD, self.red))
-            revoke.assert_called_once()
-
-    def test_failed_pr_checks_reject_bypass(self):
-        process = type("Result", (), {"stdout": b'[{"name":"build","bucket":"fail"}]', "stderr": b""})()
-        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "build"}]}}]
-        with patch.object(health, "gh", return_value=process), patch.object(health, "pages", return_value=rules):
-            with self.assertRaises(health.ApiError):
-                health.required_pr_checks(REPO, 12)
-
-    def test_missing_required_pr_check_rejects_bypass(self):
-        process = type("Result", (), {"stdout": b'[{"name":"build","bucket":"pass"}]', "stderr": b""})()
-        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
-            {"context": "build"}, {"context": "continuous-integration/jenkins/pr-head"}]}}]
-        with patch.object(health, "gh", return_value=process), patch.object(health, "pages", return_value=rules):
-            with self.assertRaises(health.ApiError):
-                health.required_pr_checks(REPO, 12)
-
-    def test_authorised_approval_record_and_grant(self):
-        with tempfile.TemporaryDirectory() as directory:
-            record_path = pathlib.Path(directory, "approval.json")
-            good_checks = type("Result", (), {"stdout": b'[{"name":"build","bucket":"pass"},{"name":"master-health-gate","bucket":"fail"}]', "stderr": b""})()
-            rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "build"}]}}]
-            with patch.dict("os.environ", {"GITHUB_REF": "refs/heads/master"}), \
-                 patch.object(health, "authorised"), \
-                 patch.object(health, "pr", return_value=self.pull), \
-                 patch.object(health, "gh", return_value=good_checks), \
-                 patch.object(health, "pages", return_value=rules), \
-                 patch.object(health, "master_health", return_value=self.red):
-                health.validate(REPO, 12, "Known unrelated failure", "maintainer", 55, record_path)
-            record = json.loads(record_path.read_text())
-            self.assertEqual(HEAD, record["head_sha"])
-            self.assertEqual(SHA, record["master_sha"])
-            with patch.object(health, "pr", return_value=self.pull), \
-                 patch.object(health, "authorised"), \
-                 patch.object(health, "master_health", return_value=self.red), \
-                 patch.object(health, "required_pr_checks"), \
-                 patch.object(health, "set_comment") as comment, \
-                 patch.object(health, "publish") as publish:
-                health.grant(REPO, 12, 123, record_path, "run")
-                self.assertIn("artifact: 123", comment.call_args.args[2])
-                self.assertEqual("success", publish.call_args.args[2])
-
-    def test_artifact_must_belong_to_successful_manual_run(self):
-        with patch.object(health, "approval_comment", return_value={"body": health.MARKER + "\nartifact: 123"}), \
-             patch.object(health, "api", side_effect=[
-                 {"name": "master-health-bypass-12", "expired": False, "workflow_run": {"id": 55}},
-                 {"path": health.BYPASS_WORKFLOW, "event": "workflow_dispatch", "head_branch": "master",
-                  "conclusion": "failure", "actor": {"login": "maintainer"}}]):
-            with self.assertRaises(health.ApiError):
-                health.artifact_record(REPO, 12)
-
-    def test_verified_artifact_recovers_approval(self):
-        record = {"pr": 12, "head_sha": HEAD, "master_sha": SHA, "failures": self.red["failures"],
-                  "reason": "incident", "approver": "maintainer", "run_id": 55}
-        zipped = io.BytesIO()
-        with zipfile.ZipFile(zipped, "w") as archive:
-            archive.writestr("approval.json", json.dumps(record))
-        with patch.object(health, "approval_comment", return_value={"body": health.MARKER + "\nartifact: 123\n"}), \
-             patch.object(health, "api", side_effect=[
-                 {"name": "master-health-bypass-12", "expired": False, "workflow_run": {"id": 55}},
-                 {"path": health.BYPASS_WORKFLOW, "event": "workflow_dispatch", "head_branch": "master",
-                  "conclusion": "success", "actor": {"login": "maintainer"}}]), \
-             patch.object(health, "gh", return_value=zipped.getvalue()):
-            self.assertEqual(record, health.artifact_record(REPO, 12))
-
-    def test_no_duplicate_comment_and_idempotent_status(self):
-        with patch.object(health, "comments", return_value=[{"id": 1, "user": {"login": health.BOT}, "body": health.MARKER},
-                                                         {"id": 2, "user": {"login": health.BOT}, "body": health.MARKER}]):
-            with self.assertRaises(health.ApiError):
-                health.approval_comment(REPO, 12)
-        with patch.object(health, "api", return_value={"statuses": [{"context": health.CONTEXT,
-                                                                       "state": "failure", "description": "master red"}]}), \
-             patch.object(health.subprocess, "run") as post:
-            health.publish(REPO, HEAD, "failure", "master red", "run")
-            post.assert_not_called()
-
-    def test_stale_success_prevented_on_concurrent_master_change(self):
-        with patch.object(health, "pr", return_value=self.pull), patch.object(health, "revoke"), \
-             patch.object(health, "master_sha", return_value="c" * 40), \
-             patch.object(health, "publish") as publish:
+    def test_concurrent_master_change_prevents_success(self):
+        with patch.object(health, "pr", return_value=self.pull), \
+             patch.object(health, "master_sha", return_value="d" * 40), \
+             patch.object(health, "publish") as published:
             health.refresh_one(REPO, 12, self.green, "run")
-            self.assertEqual("pending", publish.call_args.args[2])
+            self.assertEqual("pending", published.call_args.args[2])
+
+    def test_status_publication_is_idempotent(self):
+        with patch.object(health, "api", return_value={"statuses": [{"context": health.CONTEXT,
+                                                                         "state": "failure", "description": "master red"}]}), \
+             patch.object(health.subprocess, "run") as post:
+            health.publish(REPO, PR_HEAD, "failure", "master red", "run")
+            post.assert_not_called()
 
 
 if __name__ == "__main__":
