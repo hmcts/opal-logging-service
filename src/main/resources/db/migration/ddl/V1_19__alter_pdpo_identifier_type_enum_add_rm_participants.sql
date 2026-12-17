@@ -9,7 +9,7 @@
 *
 * Date          Author         Version     Nature of Change
 * ----------    -----------    --------    ----------------------------------------------------------------------------
-* 17/12/2026    Opal RM        1.0         PO-11784, PO-11786, PO-11775, PO-11779 - RM Account Details participants
+* 17/12/2026    Tom Reed       1.0         PO-11784, PO-11786, PO-11775, PO-11779 - RM Account Details participants
 *
 **/
 
