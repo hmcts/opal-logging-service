@@ -107,6 +107,17 @@ The listener uses `Session.CLIENT_ACKNOWLEDGE`, so acknowledgements are only sen
 `@JmsListener` completes successfully. Let exceptions propagate (do not swallow them) so
 failed messages are redelivered.
 
+### Reciprocal Maintenance participant identifiers
+
+Apply the Logging Service migration `V1_19` before Maintenance sends the new PDPO
+participant types. The same numeric ID can identify different records across tables.
+
+| Participant type | Maintenance record ID |
+| --- | --- |
+| `RM_PARTY` | `parties.party_id` |
+| `RM_THIRD_PARTY_CONTACT` | `third_party_contact.third_party_contact_id` |
+| `RM_DEBTOR_DETAIL` | `debtor_detail.debtor_detail_id` |
+
 ### Azure Service Bus emulator (local)
 `docker compose up` now includes the Service Bus emulator plus its SQL Server dependency.
 The emulator configuration lives in `ServiceBus_Emulator_config.json` and defines the
