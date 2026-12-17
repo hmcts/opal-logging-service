@@ -197,7 +197,7 @@ dependencyManagement {
   }
   configurations(project.configurations.openapiCompileClasspath, project.configurations.openapiRuntimeClasspath) {
     imports {
-      mavenBom "tools.jackson:jackson-bom:3.3.0"
+      mavenBom "tools.jackson:jackson-bom:3.3.1"
     }
   }
 }
