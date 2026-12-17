@@ -193,7 +193,7 @@ dependencyUpdates {
 dependencyManagement {
   imports {
     mavenBom "io.netty:netty-bom:4.2.22.Final"
-    mavenBom "com.fasterxml.jackson:jackson-bom:2.23.0"
+    mavenBom "com.fasterxml.jackson:jackson-bom:2.23.1"
   }
   configurations(project.configurations.openapiCompileClasspath, project.configurations.openapiRuntimeClasspath) {
     imports {
