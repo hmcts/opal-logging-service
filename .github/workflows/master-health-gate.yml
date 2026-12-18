@@ -1,0 +1,52 @@
+name: Master health gate
+
+on:
+  status: {}
+  check_run:
+    types: [created, rerequested, completed]
+  check_suite:
+    types: [completed]
+  workflow_run:
+    workflows: [Template CI, CodeQL, PR master gate refresh signal]
+    types: [requested, in_progress, completed]
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  checks: read
+  statuses: write
+  pull-requests: read
+
+concurrency:
+  group: master-health-gate-serial
+  cancel-in-progress: false
+
+jobs:
+  master-health-gate-publisher:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'status' && contains(github.event.branches.*.name, 'master')) ||
+      (github.event_name == 'check_run' && github.event.check_run.check_suite.head_branch == 'master') ||
+      (github.event_name == 'check_suite' && github.event.check_suite.head_branch == 'master') ||
+      github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Load gate script from protected master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          master_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/master" --jq '.object.sha')"
+          if [[ ! "$master_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not resolve a valid master commit SHA" >&2
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/contents/bin/ci/master_health.py?ref=${master_sha}" \
+            --jq '.content' | base64 --decode > "$RUNNER_TEMP/master_health.py"
+          test -s "$RUNNER_TEMP/master_health.py"
+      - name: Refresh master health status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/master_health.py" refresh
