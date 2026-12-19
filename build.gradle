@@ -217,7 +217,7 @@ repositories {
 
 ext {
   log4JVersion = "2.26.1"
-  logbackVersion = "1.6.8"
+  logbackVersion = "1.6.10"
   nettyVersion = "4.1.132.Final"
 }
 
